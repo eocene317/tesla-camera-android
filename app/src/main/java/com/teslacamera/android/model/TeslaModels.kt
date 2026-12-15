@@ -1,0 +1,119 @@
+package com.teslacamera.android.model
+
+import android.net.Uri
+
+enum class ClipType(val label: String) {
+    ALL("所有"),
+    SAVED("事件"),
+    SENTRY("哨兵"),
+    RECENT("记录仪"),
+}
+
+enum class CameraAngle(
+    val label: String,
+    val shortCode: String,
+    val fileToken: String,
+) {
+    FRONT("前", "f", "front"),
+    BACK("后", "b", "back"),
+    LEFT("左", "l", "left_repeater"),
+    RIGHT("右", "r", "right_repeater");
+
+    companion object {
+        fun fromShortCode(code: String?): CameraAngle =
+            entries.firstOrNull { it.shortCode == code } ?: FRONT
+    }
+}
+
+enum class PlayerLayoutMode(val label: String) {
+    PIP("主视图 + 四角小窗"),
+    GRID("2×2 四宫格"),
+}
+
+enum class ExportStatus(val label: String) {
+    IN_PROGRESS("进行中"),
+    SUCCESS("导出成功"),
+    FAILED("导出失败"),
+}
+
+data class CameraFile(
+    val uriString: String,
+    val name: String,
+    val relativePath: String,
+) {
+    fun toUri(): Uri = Uri.parse(uriString)
+}
+
+data class TeslaEvent(
+    val timestampRaw: String,
+    val timestampMs: Long,
+    val city: String = "",
+    val estLat: String = "",
+    val estLon: String = "",
+    val reason: String = "",
+    val camera: String = "",
+    val relativeDir: String = "",
+)
+
+data class TeslaClip(
+    val id: String,
+    val title: String,
+    val timestampMs: Long,
+    val type: ClipType,
+    val relativeDir: String,
+    val front: CameraFile? = null,
+    val back: CameraFile? = null,
+    val left: CameraFile? = null,
+    val right: CameraFile? = null,
+    val event: TeslaEvent? = null,
+) {
+    fun fileFor(camera: CameraAngle): CameraFile? = when (camera) {
+        CameraAngle.FRONT -> front
+        CameraAngle.BACK -> back
+        CameraAngle.LEFT -> left
+        CameraAngle.RIGHT -> right
+    }
+
+    fun availableCameras(): List<CameraAngle> =
+        CameraAngle.entries.filter { fileFor(it) != null }
+
+    fun firstAvailableCamera(preferred: CameraAngle = CameraAngle.FRONT): CameraAngle =
+        if (fileFor(preferred) != null) preferred
+        else availableCameras().firstOrNull() ?: CameraAngle.FRONT
+}
+
+data class TrimSelection(
+    val startMs: Long = 0L,
+    val endMs: Long? = null,
+) {
+    fun isCustomRange(durationMs: Long): Boolean {
+        val effectiveEnd = endMs ?: durationMs
+        return startMs > 0L || (durationMs > 0L && effectiveEnd < durationMs)
+    }
+}
+
+data class ExportSegmentSpec(
+    val clip: TeslaClip,
+    val file: CameraFile,
+    val clipStartMs: Long = 0L,
+    val clipEndMs: Long? = null,
+)
+
+data class WatermarkTimelineSegment(
+    val outputStartMs: Long,
+    val outputEndMs: Long,
+    val wallClockStartMs: Long,
+)
+
+data class ExportTask(
+    val id: String,
+    val sourceKey: String,
+    val fileName: String,
+    val camera: CameraAngle,
+    val rangeLabel: String = "",
+    val exportDirLabel: String,
+    val outputUriString: String? = null,
+    val status: ExportStatus = ExportStatus.IN_PROGRESS,
+    val progressPercent: Int = 0,
+    val message: String = "",
+)
