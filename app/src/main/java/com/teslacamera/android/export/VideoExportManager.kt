@@ -120,13 +120,8 @@ class VideoExportManager(
         exportDirLabel: String,
     ): EnqueueExportResult {
         if (clips.isEmpty()) return EnqueueExportResult.CameraMissing
-
         val sortedClips = clips.sortedBy { it.timestampMs }
         val safeStartMs = firstClipStartMs.coerceAtLeast(0L)
-
-        if (sortedClips.size == 1 && lastClipEndMs != null && lastClipEndMs <= safeStartMs + MIN_TRIM_DURATION_MS) {
-            return EnqueueExportResult.InvalidRange
-        }
 
         val segmentSpecs = sortedClips.mapIndexed { index, clip ->
             val file = clip.fileFor(camera) ?: return EnqueueExportResult.CameraMissing
@@ -139,14 +134,41 @@ class VideoExportManager(
                 clipEndMs = segEnd,
             )
         }
+        return enqueueSegmentExport(
+            segments = segmentSpecs,
+            camera = camera,
+            exportTreeUri = exportTreeUri,
+            exportDirLabel = exportDirLabel,
+        )
+    }
 
-        val firstSeg = segmentSpecs.first()
-        val lastSeg = segmentSpecs.last()
-        val isMultiClip = segmentSpecs.size > 1
-        val isTrimmed = safeStartMs > 0L || lastClipEndMs != null
+    /**
+     * Enqueues an ordered list of ExportSegmentSpecs (preserving exact segment order),
+     * supporting single-clip trim, contiguous multi-clip stitching, and arbitrary 2-clip stitching.
+     */
+    fun enqueueSegmentExport(
+        segments: List<ExportSegmentSpec>,
+        camera: CameraAngle,
+        exportTreeUri: Uri?,
+        exportDirLabel: String,
+    ): EnqueueExportResult {
+        if (segments.isEmpty()) return EnqueueExportResult.CameraMissing
 
-        val startEpochMs = firstSeg.clip.timestampMs + safeStartMs
-        val endEpochMs = lastClipEndMs?.let { lastSeg.clip.timestampMs + it }
+        val normalizedSegments = segments.map { seg ->
+            val safeStart = seg.clipStartMs.coerceAtLeast(0L)
+            if (seg.clipEndMs != null && seg.clipEndMs <= safeStart + MIN_TRIM_DURATION_MS) {
+                return EnqueueExportResult.InvalidRange
+            }
+            seg.copy(clipStartMs = safeStart)
+        }
+
+        val firstSeg = normalizedSegments.first()
+        val lastSeg = normalizedSegments.last()
+        val isMultiClip = normalizedSegments.size > 1
+        val isTrimmed = firstSeg.clipStartMs > 0L || lastSeg.clipEndMs != null
+
+        val startEpochMs = firstSeg.clip.timestampMs + firstSeg.clipStartMs
+        val endEpochMs = lastSeg.clipEndMs?.let { lastSeg.clip.timestampMs + it }
 
         val outputFileName = TeslaCamParser.buildExportFileName(
             baseFileName = firstSeg.file.name,
@@ -156,7 +178,9 @@ class VideoExportManager(
             isMultiClip = isMultiClip,
         )
 
-        val sourceKey = "${firstSeg.file.relativePath}..${lastSeg.file.relativePath}|$safeStartMs..${lastClipEndMs ?: -1L}"
+        val sourceKey = normalizedSegments.joinToString("|") {
+            "${it.file.relativePath}:${it.clipStartMs}:${it.clipEndMs ?: -1L}"
+        }
         val duplicate = _tasks.value.any {
             it.sourceKey == sourceKey && it.status != ExportStatus.FAILED
         }
@@ -166,14 +190,14 @@ class VideoExportManager(
 
         val rangeLabel = buildString {
             append(TeslaCamParser.formatClockOnly(startEpochMs))
-            append(" ~ ")
+            append(" → ")
             if (endEpochMs != null) {
                 append(TeslaCamParser.formatClockOnly(endEpochMs))
             } else {
                 append(TeslaCamParser.formatClockOnly(lastSeg.clip.timestampMs + DEFAULT_CLIP_DURATION_MS))
             }
             if (isMultiClip) {
-                append(" (${segmentSpecs.size}段拼接)")
+                append(" (${normalizedSegments.size}段拼接)")
             }
         }
 
@@ -194,7 +218,7 @@ class VideoExportManager(
         pendingQueue.addLast(
             PendingExportRequest(
                 taskId = taskId,
-                segments = segmentSpecs,
+                segments = normalizedSegments,
                 fileName = outputFileName,
                 exportTreeUri = exportTreeUri,
                 exportDirLabel = exportDirLabel,

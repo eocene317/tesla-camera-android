@@ -4,6 +4,7 @@ import com.teslacamera.android.data.ScannedEntry
 import com.teslacamera.android.data.TeslaCamParser
 import com.teslacamera.android.model.CameraAngle
 import com.teslacamera.android.model.ClipType
+import com.teslacamera.android.model.TrimMarker
 import com.teslacamera.android.model.WatermarkTimelineSegment
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -251,5 +252,56 @@ class TeslaCamParserTest {
                 zoneId = shanghaiZone,
             ),
         )
+    }
+
+    @Test
+    fun resolveMarkedExportSegments_includesMiddleClipWhenContiguous() {
+        val entries = listOf(
+            ScannedEntry("2024-05-01_12-30-00-front.mp4", "content://1", "/SavedClips/evt/2024-05-01_12-30-00-front.mp4", "/SavedClips/evt/"),
+            ScannedEntry("2024-05-01_12-31-00-front.mp4", "content://2", "/SavedClips/evt/2024-05-01_12-31-00-front.mp4", "/SavedClips/evt/"),
+            ScannedEntry("2024-05-01_12-32-00-front.mp4", "content://3", "/SavedClips/evt/2024-05-01_12-32-00-front.mp4", "/SavedClips/evt/"),
+        )
+        val clips = TeslaCamParser.buildClips(entries, zoneId = shanghaiZone)
+        val clipA = clips.first { it.title == "2024年05月01日 12:30:00" }
+        val clipC = clips.first { it.title == "2024年05月01日 12:32:00" }
+
+        val segments = TeslaCamParser.resolveMarkedExportSegments(
+            allClips = clips,
+            start = TrimMarker(clipA.id, clipA.title, clipA.timestampMs, 45_000L),
+            end = TrimMarker(clipC.id, clipC.title, clipC.timestampMs, 15_000L),
+            camera = CameraAngle.FRONT,
+        )
+        assertEquals(3, segments.size)
+        assertEquals(45_000L, segments[0].clipStartMs)
+        assertNull(segments[0].clipEndMs)
+        assertEquals(0L, segments[1].clipStartMs)
+        assertNull(segments[1].clipEndMs)
+        assertEquals(0L, segments[2].clipStartMs)
+        assertEquals(15_000L, segments[2].clipEndMs)
+    }
+
+    @Test
+    fun resolveMarkedExportSegments_stitchesTwoNonContiguousClipsDirectly() {
+        val entries = listOf(
+            ScannedEntry("2024-05-01_09-30-00-front.mp4", "content://1", "/SentryClips/s1/2024-05-01_09-30-00-front.mp4", "/SentryClips/s1/"),
+            ScannedEntry("2024-05-01_12-30-00-front.mp4", "content://2", "/SavedClips/e1/2024-05-01_12-30-00-front.mp4", "/SavedClips/e1/"),
+        )
+        val clips = TeslaCamParser.buildClips(entries, zoneId = shanghaiZone)
+        val clipSentry = clips.first { it.title == "2024年05月01日 09:30:00" }
+        val clipSaved = clips.first { it.title == "2024年05月01日 12:30:00" }
+
+        val segments = TeslaCamParser.resolveMarkedExportSegments(
+            allClips = clips,
+            start = TrimMarker(clipSentry.id, clipSentry.title, clipSentry.timestampMs, 10_000L),
+            end = TrimMarker(clipSaved.id, clipSaved.title, clipSaved.timestampMs, 25_000L),
+            camera = CameraAngle.FRONT,
+        )
+        assertEquals(2, segments.size)
+        assertEquals(clipSentry.id, segments[0].clip.id)
+        assertEquals(10_000L, segments[0].clipStartMs)
+        assertNull(segments[0].clipEndMs)
+        assertEquals(clipSaved.id, segments[1].clip.id)
+        assertEquals(0L, segments[1].clipStartMs)
+        assertEquals(25_000L, segments[1].clipEndMs)
     }
 }

@@ -7,14 +7,17 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.teslacamera.android.data.AppPreferences
+import com.teslacamera.android.data.TeslaCamParser
 import com.teslacamera.android.data.TeslaCamScanner
 import com.teslacamera.android.export.EnqueueExportResult
 import com.teslacamera.android.export.VideoExportManager
 import com.teslacamera.android.model.CameraAngle
 import com.teslacamera.android.model.ClipType
+import com.teslacamera.android.model.ExportSegmentSpec
 import com.teslacamera.android.model.ExportTask
 import com.teslacamera.android.model.PlayerLayoutMode
 import com.teslacamera.android.model.TeslaClip
+import com.teslacamera.android.model.TrimMarker
 import com.teslacamera.android.model.TrimSelection
 import com.teslacamera.android.player.MultiCameraPlayerController
 import com.teslacamera.android.player.PlaybackUiState
@@ -161,36 +164,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectClip(clip: TeslaClip) {
         if (_uiState.value.selectedClip?.id == clip.id) return
-        _uiState.update {
-            it.copy(
-                selectedClip = clip,
-                trimSelection = TrimSelection(),
-            )
-        }
+        // Preserve trimSelection so users can mark Start on one clip and End on another clip!
+        _uiState.update { it.copy(selectedClip = clip) }
         playerController.loadClip(clip)
     }
 
     fun markTrimStartAtCurrentPosition() {
+        val clip = _uiState.value.selectedClip ?: return
         val pos = playbackState.value.currentPositionMs.coerceAtLeast(0L)
+        val newStart = TrimMarker(
+            clipId = clip.id,
+            clipTitle = clip.title,
+            clipTimestampMs = clip.timestampMs,
+            offsetMs = pos,
+        )
         _uiState.update { state ->
-            val currentEnd = state.trimSelection.endMs
-            val nextEnd = if (currentEnd != null && currentEnd <= pos + 500L) null else currentEnd
-            state.copy(trimSelection = TrimSelection(startMs = pos, endMs = nextEnd))
+            val currentEnd = state.trimSelection.end
+            val keepEnd = when {
+                currentEnd == null -> null
+                currentEnd.clipId == clip.id && currentEnd.offsetMs <= pos + 500L -> null
+                else -> currentEnd
+            }
+            val nextSelection = TrimSelection(start = newStart, end = keepEnd)
+            val hint = if (nextSelection.isCrossClip && keepEnd != null) {
+                "已设起点 ${TeslaCamParser.formatClockOnly(newStart.wallClockMs)}，已与终点形成跨片段拼接"
+            } else {
+                "已设起点 ${TeslaCamParser.formatClockOnly(newStart.wallClockMs)}，可在本片段或切换另一视频设终点"
+            }
+            state.copy(
+                trimSelection = nextSelection,
+                snackbarMessage = hint,
+            )
         }
     }
 
     fun markTrimEndAtCurrentPosition() {
+        val clip = _uiState.value.selectedClip ?: return
         val pos = playbackState.value.currentPositionMs.coerceAtLeast(0L)
+        val newEnd = TrimMarker(
+            clipId = clip.id,
+            clipTitle = clip.title,
+            clipTimestampMs = clip.timestampMs,
+            offsetMs = pos,
+        )
         _uiState.update { state ->
-            val currentStart = state.trimSelection.startMs
-            val nextStart = if (pos <= currentStart + 500L) 0L else currentStart
-            state.copy(trimSelection = TrimSelection(startMs = nextStart, endMs = pos))
+            val currentStart = state.trimSelection.start
+            val keepStart = when {
+                currentStart == null -> null
+                currentStart.clipId == clip.id && pos <= currentStart.offsetMs + 500L -> null
+                else -> currentStart
+            }
+            val nextSelection = TrimSelection(start = keepStart, end = newEnd)
+            val hint = if (nextSelection.isCrossClip && keepStart != null) {
+                "已设终点 ${TeslaCamParser.formatClockOnly(newEnd.wallClockMs)}，点「拼接导出」即可合并两个视频"
+            } else {
+                "已设终点 ${TeslaCamParser.formatClockOnly(newEnd.wallClockMs)}"
+            }
+            state.copy(
+                trimSelection = nextSelection,
+                snackbarMessage = hint,
+            )
         }
     }
 
-    fun updateTrimSelection(startMs: Long, endMs: Long?) {
+    fun updateSingleClipTrim(clip: TeslaClip, startMs: Long, endMs: Long?) {
+        val safeStart = startMs.coerceAtLeast(0L)
+        val startMarker = if (safeStart > 0L) {
+            TrimMarker(clip.id, clip.title, clip.timestampMs, safeStart)
+        } else {
+            null
+        }
+        val endMarker = if (endMs != null) {
+            TrimMarker(clip.id, clip.title, clip.timestampMs, endMs)
+        } else {
+            null
+        }
         _uiState.update {
-            it.copy(trimSelection = TrimSelection(startMs = startMs.coerceAtLeast(0L), endMs = endMs))
+            it.copy(trimSelection = TrimSelection(start = startMarker, end = endMarker))
         }
     }
 
@@ -256,6 +306,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun startSegmentExport(
+        segments: List<ExportSegmentSpec>,
+        camera: CameraAngle,
+    ): Boolean {
+        if (segments.isEmpty()) {
+            showMessage("所选片段中缺少「${camera.label}」视角视频")
+            return false
+        }
+        setPreferredExportCamera(camera)
+
+        val exportTreeUri = _uiState.value.exportDirUriString?.let { Uri.parse(it) }
+        val result = exportManager.enqueueSegmentExport(
+            segments = segments,
+            camera = camera,
+            exportTreeUri = exportTreeUri,
+            exportDirLabel = _uiState.value.exportDirLabel,
+        )
+        return handleEnqueueResult(result, camera)
+    }
+
     fun startRangeExport(
         clips: List<TeslaClip>,
         camera: CameraAngle,
@@ -277,26 +347,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             exportTreeUri = exportTreeUri,
             exportDirLabel = _uiState.value.exportDirLabel,
         )
-        return when (result) {
-            is EnqueueExportResult.Started -> {
-                showMessage("区间导出任务已开始（${result.task.rangeLabel}），请耐心等待")
-                true
-            }
+        return handleEnqueueResult(result, camera)
+    }
 
-            EnqueueExportResult.AlreadyExists -> {
-                showMessage("相同区间的导出任务已存在")
-                false
-            }
+    private fun handleEnqueueResult(
+        result: EnqueueExportResult,
+        camera: CameraAngle,
+    ): Boolean = when (result) {
+        is EnqueueExportResult.Started -> {
+            showMessage("导出任务已开始（${result.task.rangeLabel}），请耐心等待")
+            true
+        }
 
-            EnqueueExportResult.CameraMissing -> {
-                showMessage("所选片段中缺少「${camera.label}」视角视频")
-                false
-            }
+        EnqueueExportResult.AlreadyExists -> {
+            showMessage("相同区间的导出任务已存在")
+            false
+        }
 
-            EnqueueExportResult.InvalidRange -> {
-                showMessage("裁剪区间过短，请确保结束时间晚于开始时间")
-                false
-            }
+        EnqueueExportResult.CameraMissing -> {
+            showMessage("所选片段中缺少「${camera.label}」视角视频")
+            false
+        }
+
+        EnqueueExportResult.InvalidRange -> {
+            showMessage("裁剪区间过短，请确保结束时间晚于开始时间")
+            false
         }
     }
 

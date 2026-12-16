@@ -82,13 +82,38 @@ data class TeslaClip(
         else availableCameras().firstOrNull() ?: CameraAngle.FRONT
 }
 
-data class TrimSelection(
-    val startMs: Long = 0L,
-    val endMs: Long? = null,
+data class TrimMarker(
+    val clipId: String,
+    val clipTitle: String,
+    val clipTimestampMs: Long,
+    val offsetMs: Long,
 ) {
-    fun isCustomRange(durationMs: Long): Boolean {
-        val effectiveEnd = endMs ?: durationMs
-        return startMs > 0L || (durationMs > 0L && effectiveEnd < durationMs)
+    val wallClockMs: Long
+        get() = clipTimestampMs + offsetMs
+}
+
+data class TrimSelection(
+    val start: TrimMarker? = null,
+    val end: TrimMarker? = null,
+) {
+    val hasAnyMark: Boolean
+        get() = start != null || end != null
+
+    val isCrossClip: Boolean
+        get() = start != null && end != null && start.clipId != end.clipId
+
+    fun startOffsetForClip(clipId: String): Long =
+        if (start?.clipId == clipId) start.offsetMs else 0L
+
+    fun endOffsetForClip(clipId: String): Long? =
+        if (end?.clipId == clipId) end.offsetMs else null
+
+    fun isCustomRangeForClip(clipId: String, durationMs: Long): Boolean {
+        if (isCrossClip) return true
+        val s = startOffsetForClip(clipId)
+        val e = endOffsetForClip(clipId)
+        val effectiveEnd = e ?: durationMs
+        return s > 0L || (durationMs > 0L && effectiveEnd < durationMs)
     }
 }
 

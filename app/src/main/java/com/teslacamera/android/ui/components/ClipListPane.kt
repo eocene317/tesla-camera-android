@@ -40,9 +40,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.teslacamera.android.data.TeslaCamParser
 import com.teslacamera.android.model.CameraAngle
 import com.teslacamera.android.model.ClipType
 import com.teslacamera.android.model.TeslaClip
+import com.teslacamera.android.model.TrimSelection
 import com.teslacamera.android.ui.theme.TeslaBorder
 import com.teslacamera.android.ui.theme.TeslaDarkBackground
 import com.teslacamera.android.ui.theme.TeslaDarkSurface
@@ -57,6 +59,7 @@ fun ClipListPane(
     filteredClips: List<TeslaClip>,
     selectedFilter: ClipType,
     selectedClipId: String?,
+    trimSelection: TrimSelection,
     isScanning: Boolean,
     onSelectFilter: (ClipType) -> Unit,
     onSelectClip: (TeslaClip) -> Unit,
@@ -154,6 +157,8 @@ fun ClipListPane(
                         ClipListItem(
                             clip = clip,
                             isActive = isActive,
+                            startOffsetMs = if (trimSelection.start?.clipId == clip.id) trimSelection.start.offsetMs else null,
+                            endOffsetMs = if (trimSelection.end?.clipId == clip.id) trimSelection.end.offsetMs else null,
                             onClick = { onSelectClip(clip) },
                         )
                     }
@@ -167,6 +172,8 @@ fun ClipListPane(
 private fun ClipListItem(
     clip: TeslaClip,
     isActive: Boolean,
+    startOffsetMs: Long?,
+    endOffsetMs: Long?,
     onClick: () -> Unit,
 ) {
     Surface(
@@ -229,6 +236,36 @@ private fun ClipListItem(
                                 text = angle.label,
                                 fontSize = 10.sp,
                                 color = if (present) TeslaTextPrimary.copy(alpha = 0.78f) else TeslaTextSecondary.copy(alpha = 0.25f),
+                            )
+                        }
+                    }
+                    if (startOffsetMs != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color(0xFF1D4ED8))
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = "起点 ${TeslaCamParser.formatDuration(startOffsetMs)}",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                    if (endOffsetMs != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color(0xFF0E7490))
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = "终点 ${TeslaCamParser.formatDuration(endOffsetMs)}",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
                             )
                         }
                     }

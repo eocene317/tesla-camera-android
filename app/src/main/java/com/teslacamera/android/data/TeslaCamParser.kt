@@ -3,8 +3,10 @@ package com.teslacamera.android.data
 import com.teslacamera.android.model.CameraAngle
 import com.teslacamera.android.model.CameraFile
 import com.teslacamera.android.model.ClipType
+import com.teslacamera.android.model.ExportSegmentSpec
 import com.teslacamera.android.model.TeslaClip
 import com.teslacamera.android.model.TeslaEvent
+import com.teslacamera.android.model.TrimMarker
 import com.teslacamera.android.model.WatermarkTimelineSegment
 import org.json.JSONObject
 import java.time.Instant
@@ -118,6 +120,71 @@ object TeslaCamParser {
         }
 
         return sameDirClips.subList(startIdx, endIdx + 1)
+    }
+
+    /**
+     * Resolves an explicit Start marker (on clip A) and End marker (on clip B) into export segments.
+     * - Same clip: trims [start.offsetMs, end.offsetMs].
+     * - Two clips in the same contiguous session with start earlier than end: includes intermediate clips.
+     * - Any other two clips (non-contiguous or different folders): stitches [startClip(start..end), endClip(0..end)].
+     */
+    fun resolveMarkedExportSegments(
+        allClips: List<TeslaClip>,
+        start: TrimMarker,
+        end: TrimMarker,
+        camera: CameraAngle,
+    ): List<ExportSegmentSpec> {
+        val startClip = allClips.firstOrNull { it.id == start.clipId } ?: return emptyList()
+        val endClip = allClips.firstOrNull { it.id == end.clipId } ?: return emptyList()
+        val startFile = startClip.fileFor(camera) ?: return emptyList()
+        val endFile = endClip.fileFor(camera) ?: return emptyList()
+
+        val safeStartOffset = start.offsetMs.coerceAtLeast(0L)
+        val safeEndOffset = end.offsetMs.coerceAtLeast(0L)
+
+        if (startClip.id == endClip.id) {
+            return listOf(
+                ExportSegmentSpec(
+                    clip = startClip,
+                    file = startFile,
+                    clipStartMs = safeStartOffset,
+                    clipEndMs = safeEndOffset,
+                ),
+            )
+        }
+
+        val contiguous = findContiguousSessionClips(allClips, startClip, camera)
+        val startIdx = contiguous.indexOfFirst { it.id == startClip.id }
+        val endIdx = contiguous.indexOfFirst { it.id == endClip.id }
+
+        if (startIdx >= 0 && endIdx > startIdx) {
+            val sub = contiguous.subList(startIdx, endIdx + 1)
+            return sub.mapIndexed { idx, clip ->
+                val file = clip.fileFor(camera) ?: return emptyList()
+                ExportSegmentSpec(
+                    clip = clip,
+                    file = file,
+                    clipStartMs = if (idx == 0) safeStartOffset else 0L,
+                    clipEndMs = if (idx == sub.lastIndex) safeEndOffset else null,
+                )
+            }
+        }
+
+        // Non-contiguous or arbitrary two clips: stitch start clip tail + end clip head directly
+        return listOf(
+            ExportSegmentSpec(
+                clip = startClip,
+                file = startFile,
+                clipStartMs = safeStartOffset,
+                clipEndMs = null,
+            ),
+            ExportSegmentSpec(
+                clip = endClip,
+                file = endFile,
+                clipStartMs = 0L,
+                clipEndMs = safeEndOffset,
+            ),
+        )
     }
 
     fun resolveWatermarkWallClockMs(

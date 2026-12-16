@@ -438,9 +438,34 @@ private fun PlaybackControlsBar(
     val duration = playbackState.durationMs.coerceAtLeast(1L)
     val sliderMax = duration.toFloat()
     val sliderPos = playbackState.currentPositionMs.coerceIn(0L, duration).toFloat()
-    val hasCustomTrim = trimSelection.isCustomRange(playbackState.durationMs)
-    val effectiveEndMs = (trimSelection.endMs ?: playbackState.durationMs).coerceIn(0L, duration)
-    val effectiveStartMs = trimSelection.startMs.coerceIn(0L, effectiveEndMs)
+
+    val startMarker = trimSelection.start
+    val endMarker = trimSelection.end
+    val isCrossClip = trimSelection.isCrossClip
+    val startOnCurrentClip = startMarker?.clipId == clip.id
+    val endOnCurrentClip = endMarker?.clipId == clip.id
+    val hasAnyMark = trimSelection.hasAnyMark
+
+    // Highlight range on the current clip's timeline bar
+    val highlightRange: Pair<Long, Long>? = remember(clip.id, startMarker, endMarker, playbackState.durationMs) {
+        if (playbackState.durationMs <= 0L) return@remember null
+        when {
+            startOnCurrentClip && endOnCurrentClip -> {
+                val s = startMarker!!.offsetMs.coerceIn(0L, duration)
+                val e = endMarker!!.offsetMs.coerceIn(s, duration)
+                s to e
+            }
+            startOnCurrentClip -> {
+                val s = startMarker!!.offsetMs.coerceIn(0L, duration)
+                s to duration
+            }
+            endOnCurrentClip -> {
+                val e = endMarker!!.offsetMs.coerceIn(0L, duration)
+                0L to e
+            }
+            else -> null
+        }
+    }
 
     // Compute relative event dot marker on timeline if event falls within clip
     val eventFraction = remember(clip.id, clip.event, playbackState.durationMs) {
@@ -505,9 +530,9 @@ private fun PlaybackControlsBar(
                         ),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (hasCustomTrim && playbackState.durationMs > 0L) {
-                        val startFrac = (effectiveStartMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-                        val endFrac = (effectiveEndMs.toFloat() / duration.toFloat()).coerceIn(startFrac, 1f)
+                    if (highlightRange != null && playbackState.durationMs > 0L) {
+                        val startFrac = (highlightRange.first.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+                        val endFrac = (highlightRange.second.toFloat() / duration.toFloat()).coerceIn(startFrac, 1f)
                         BoxWithConstraints(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -576,7 +601,7 @@ private fun PlaybackControlsBar(
                 }
             }
 
-            // Compact A/B trim toolbar for quick interval marking while watching
+            // Compact A/B trim toolbar supporting both single-clip and cross-clip marking
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -587,43 +612,55 @@ private fun PlaybackControlsBar(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(if (trimSelection.startMs > 0L) Color(0xFF1D4ED8) else TeslaDarkSurfaceVariant)
+                        .background(if (startMarker != null) Color(0xFF1D4ED8) else TeslaDarkSurfaceVariant)
                         .clickable(onClick = onMarkTrimStart)
                         .padding(horizontal = 8.dp, vertical = 3.dp),
                 ) {
+                    val label = when {
+                        startMarker == null -> "设为起点"
+                        startOnCurrentClip -> "起点 ${TeslaCamParser.formatDuration(startMarker.offsetMs)}"
+                        else -> "起点 ${TeslaCamParser.formatClockOnly(startMarker.wallClockMs)}"
+                    }
                     Text(
-                        text = if (trimSelection.startMs > 0L) {
-                            "起点 ${TeslaCamParser.formatDuration(trimSelection.startMs)}"
-                        } else {
-                            "设为起点"
-                        },
+                        text = label,
                         color = Color.White,
                         fontSize = 11.sp,
+                        maxLines = 1,
                     )
                 }
 
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(if (trimSelection.endMs != null) Color(0xFF1D4ED8) else TeslaDarkSurfaceVariant)
+                        .background(if (endMarker != null) Color(0xFF0E7490) else TeslaDarkSurfaceVariant)
                         .clickable(onClick = onMarkTrimEnd)
                         .padding(horizontal = 8.dp, vertical = 3.dp),
                 ) {
+                    val label = when {
+                        endMarker == null -> "设为终点"
+                        endOnCurrentClip -> "终点 ${TeslaCamParser.formatDuration(endMarker.offsetMs)}"
+                        else -> "终点 ${TeslaCamParser.formatClockOnly(endMarker.wallClockMs)}"
+                    }
                     Text(
-                        text = if (trimSelection.endMs != null) {
-                            "终点 ${TeslaCamParser.formatDuration(trimSelection.endMs)}"
-                        } else {
-                            "设为终点"
-                        },
+                        text = label,
                         color = Color.White,
                         fontSize = 11.sp,
+                        maxLines = 1,
                     )
                 }
 
-                if (hasCustomTrim) {
-                    val rangeDurationSec = ((effectiveEndMs - effectiveStartMs).coerceAtLeast(0L) / 1000L)
+                if (hasAnyMark) {
+                    val statusText = when {
+                        isCrossClip -> "跨片段拼接"
+                        startOnCurrentClip && endOnCurrentClip -> {
+                            val sec = ((endMarker!!.offsetMs - startMarker!!.offsetMs).coerceAtLeast(0L) / 1000L)
+                            "已选 ${sec}s"
+                        }
+                        startMarker != null && endMarker == null -> "可切视频设终点"
+                        else -> "已设终点"
+                    }
                     Text(
-                        text = "已选 ${rangeDurationSec}s",
+                        text = statusText,
                         color = Color(0xFF93C5FD),
                         fontSize = 11.sp,
                         maxLines = 1,
@@ -645,7 +682,7 @@ private fun PlaybackControlsBar(
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(TeslaRed.copy(alpha = if (hasCustomTrim) 0.92f else 0.72f))
+                        .background(TeslaRed.copy(alpha = if (hasAnyMark) 0.92f else 0.72f))
                         .clickable(onClick = onOpenExport)
                         .padding(horizontal = 8.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -658,7 +695,11 @@ private fun PlaybackControlsBar(
                         modifier = Modifier.size(12.dp),
                     )
                     Text(
-                        text = if (hasCustomTrim) "导出区间" else "裁剪导出",
+                        text = when {
+                            isCrossClip -> "拼接导出"
+                            hasAnyMark -> "导出区间"
+                            else -> "裁剪导出"
+                        },
                         color = Color.White,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,

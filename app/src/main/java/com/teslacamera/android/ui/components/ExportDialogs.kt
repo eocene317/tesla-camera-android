@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.sp
 import com.teslacamera.android.data.AppPreferences
 import com.teslacamera.android.data.TeslaCamParser
 import com.teslacamera.android.model.CameraAngle
+import com.teslacamera.android.model.ExportSegmentSpec
 import com.teslacamera.android.model.ExportStatus
 import com.teslacamera.android.model.ExportTask
 import com.teslacamera.android.model.TeslaClip
@@ -74,6 +75,12 @@ import com.teslacamera.android.ui.theme.TeslaDarkSurfaceVariant
 import com.teslacamera.android.ui.theme.TeslaRed
 import com.teslacamera.android.ui.theme.TeslaSuccess
 import com.teslacamera.android.ui.theme.TeslaTextSecondary
+
+private enum class NativeExportMode {
+    MARKED_CROSS_CLIP,
+    SINGLE_CLIP,
+    SESSION_CONCAT,
+}
 
 @Composable
 fun ExportVideoDialog(
@@ -88,9 +95,13 @@ fun ExportVideoDialog(
     ffmpegPath: String,
     ffmpegSourceRoot: String,
     ffmpegExportPath: String,
-    onUpdateTrimSelection: (Long, Long?) -> Unit,
+    onUpdateSingleClipTrim: (TeslaClip, Long, Long?) -> Unit,
     onPickExportDir: () -> Unit,
     onResetExportDir: () -> Unit,
+    onConfirmSegmentExport: (
+        segments: List<ExportSegmentSpec>,
+        camera: CameraAngle,
+    ) -> Unit,
     onConfirmNativeExport: (
         clips: List<TeslaClip>,
         camera: CameraAngle,
@@ -108,19 +119,57 @@ fun ExportVideoDialog(
         mutableStateOf(clip.firstAvailableCamera(initialCamera))
     }
 
-    // Single-clip range state (in ms)
-    var singleRange by remember(clip.id, effectiveDurationMs, trimSelection) {
-        val start = trimSelection.startMs.coerceIn(0L, effectiveDurationMs - 500L)
-        val end = (trimSelection.endMs ?: effectiveDurationMs)
-            .coerceIn(start + 500L, effectiveDurationMs)
-        mutableStateOf(start.toFloat()..end.toFloat())
-    }
+    val hasMarkedCrossClip = trimSelection.isCrossClip &&
+        trimSelection.start != null &&
+        trimSelection.end != null
 
-    // Contiguous clips in the same folder/session for optional multi-clip concatenation
+    // Contiguous clips in the same folder/session for optional session-concat mode
     val contiguousClips = remember(allClips, clip.id, selectedCamera) {
         TeslaCamParser.findContiguousSessionClips(allClips, clip, selectedCamera)
     }
-    var useMultiClip by remember(clip.id) { mutableStateOf(false) }
+
+    var exportMode by remember(clip.id, hasMarkedCrossClip) {
+        mutableStateOf(
+            if (hasMarkedCrossClip) NativeExportMode.MARKED_CROSS_CLIP else NativeExportMode.SINGLE_CLIP,
+        )
+    }
+
+    // Cross-clip marked offsets (editable in dialog)
+    var markedStartOffsetMs by remember(trimSelection.start) {
+        mutableFloatStateOf((trimSelection.start?.offsetMs ?: 0L).coerceIn(0L, 59_000L).toFloat())
+    }
+    var markedEndOffsetMs by remember(trimSelection.end) {
+        mutableFloatStateOf((trimSelection.end?.offsetMs ?: 60_000L).coerceIn(1_000L, 60_000L).toFloat())
+    }
+
+    val resolvedMarkedSegments = remember(
+        allClips,
+        trimSelection,
+        selectedCamera,
+        markedStartOffsetMs,
+        markedEndOffsetMs,
+    ) {
+        val s = trimSelection.start
+        val e = trimSelection.end
+        if (s != null && e != null && s.clipId != e.clipId) {
+            TeslaCamParser.resolveMarkedExportSegments(
+                allClips = allClips,
+                start = s.copy(offsetMs = markedStartOffsetMs.toLong()),
+                end = e.copy(offsetMs = markedEndOffsetMs.toLong()),
+                camera = selectedCamera,
+            )
+        } else {
+            emptyList()
+        }
+    }
+
+    // Single-clip range state (in ms)
+    var singleRange by remember(clip.id, effectiveDurationMs, trimSelection) {
+        val start = trimSelection.startOffsetForClip(clip.id).coerceIn(0L, effectiveDurationMs - 500L)
+        val end = (trimSelection.endOffsetForClip(clip.id) ?: effectiveDurationMs)
+            .coerceIn(start + 500L, effectiveDurationMs)
+        mutableStateOf(start.toFloat()..end.toFloat())
+    }
 
     val anchorIndex = remember(contiguousClips, clip.id) {
         contiguousClips.indexOfFirst { it.id == clip.id }.coerceAtLeast(0)
@@ -130,16 +179,16 @@ fun ExportVideoDialog(
         mutableIntStateOf((anchorIndex + 1).coerceAtMost((contiguousClips.size - 1).coerceAtLeast(0)))
     }
     var multiStartOffsetMs by remember(clip.id) {
-        mutableFloatStateOf(trimSelection.startMs.coerceIn(0L, 59_000L).toFloat())
+        mutableFloatStateOf(trimSelection.startOffsetForClip(clip.id).coerceIn(0L, 59_000L).toFloat())
     }
     var multiEndOffsetMs by remember(clip.id) {
         mutableFloatStateOf(60_000f)
     }
 
     LaunchedEffect(contiguousClips.size) {
-        if (contiguousClips.size < 2) {
-            useMultiClip = false
-        } else {
+        if (contiguousClips.size < 2 && exportMode == NativeExportMode.SESSION_CONCAT) {
+            exportMode = if (hasMarkedCrossClip) NativeExportMode.MARKED_CROSS_CLIP else NativeExportMode.SINGLE_CLIP
+        } else if (contiguousClips.size >= 2) {
             startClipIndex = startClipIndex.coerceIn(0, contiguousClips.lastIndex)
             endClipIndex = endClipIndex.coerceIn(startClipIndex, contiguousClips.lastIndex)
         }
@@ -159,7 +208,11 @@ fun ExportVideoDialog(
         containerColor = TeslaDarkSurface,
         title = {
             Text(
-                text = "导出带时间码 MP4",
+                text = if (exportMode == NativeExportMode.MARKED_CROSS_CLIP && activeTab == 0) {
+                    "跨片段拼接导出 MP4"
+                } else {
+                    "导出带时间码 MP4"
+                },
                 color = Color.White,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -200,7 +253,13 @@ fun ExportVideoDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         CameraAngle.entries.forEach { angle ->
-                            val enabled = clip.fileFor(angle) != null
+                            val enabled = if (exportMode == NativeExportMode.MARKED_CROSS_CLIP) {
+                                val sClip = allClips.firstOrNull { it.id == trimSelection.start?.clipId }
+                                val eClip = allClips.firstOrNull { it.id == trimSelection.end?.clipId }
+                                sClip?.fileFor(angle) != null && eClip?.fileFor(angle) != null
+                            } else {
+                                clip.fileFor(angle) != null
+                            }
                             FilterChip(
                                 selected = selectedCamera == angle,
                                 onClick = { selectedCamera = angle },
@@ -216,223 +275,326 @@ fun ExportVideoDialog(
                 }
 
                 if (activeTab == 0) {
-                    // Range scope selector (Single Clip vs Multi-Clip continuous concatenation)
-                    if (contiguousClips.size >= 2) {
+                    // Export mode switcher chips
+                    if (hasMarkedCrossClip || contiguousClips.size >= 2) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
+                            if (hasMarkedCrossClip) {
+                                FilterChip(
+                                    selected = exportMode == NativeExportMode.MARKED_CROSS_CLIP,
+                                    onClick = { exportMode = NativeExportMode.MARKED_CROSS_CLIP },
+                                    label = { Text("已标记拼接", fontSize = 11.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = Color(0xFF1D4ED8),
+                                        selectedLabelColor = Color.White,
+                                    ),
+                                )
+                            }
                             FilterChip(
-                                selected = !useMultiClip,
-                                onClick = { useMultiClip = false },
-                                label = { Text("当前片段裁剪", fontSize = 12.sp) },
+                                selected = exportMode == NativeExportMode.SINGLE_CLIP,
+                                onClick = { exportMode = NativeExportMode.SINGLE_CLIP },
+                                label = { Text("当前片段", fontSize = 11.sp) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = Color(0xFF1D4ED8),
                                     selectedLabelColor = Color.White,
                                 ),
                             )
-                            FilterChip(
-                                selected = useMultiClip,
-                                onClick = { useMultiClip = true },
-                                label = { Text("跨片段拼接 (${contiguousClips.size}段可用)", fontSize = 12.sp) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Color(0xFF1D4ED8),
-                                    selectedLabelColor = Color.White,
-                                ),
-                            )
+                            if (contiguousClips.size >= 2 && !hasMarkedCrossClip) {
+                                FilterChip(
+                                    selected = exportMode == NativeExportMode.SESSION_CONCAT,
+                                    onClick = { exportMode = NativeExportMode.SESSION_CONCAT },
+                                    label = { Text("同事件拼接 (${contiguousClips.size}段)", fontSize = 11.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = Color(0xFF1D4ED8),
+                                        selectedLabelColor = Color.White,
+                                    ),
+                                )
+                            }
                         }
                     }
 
-                    if (!useMultiClip) {
-                        // Single-clip precise range slider
-                        val startWallClock = TeslaCamParser.formatClockOnly(clip.timestampMs + singleStartMs)
-                        val endWallClock = TeslaCamParser.formatClockOnly(clip.timestampMs + singleEndMs)
-                        val rangeDurationSec = ((singleEndMs - singleStartMs).coerceAtLeast(0L) / 1000L)
+                    when (exportMode) {
+                        NativeExportMode.MARKED_CROSS_CLIP -> {
+                            val startMark = trimSelection.start!!
+                            val endMark = trimSelection.end!!
+                            val startWall = startMark.clipTimestampMs + markedStartOffsetMs.toLong()
+                            val endWall = endMark.clipTimestampMs + markedEndOffsetMs.toLong()
 
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = TeslaDarkBackground,
-                            border = BorderStroke(1.dp, TeslaBorder),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = TeslaDarkBackground,
+                                border = BorderStroke(1.dp, Color(0xFF1D4ED8)),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     Text(
-                                        text = "时间区间",
-                                        color = TeslaTextSecondary,
+                                        text = if (resolvedMarkedSegments.isEmpty()) {
+                                            "所选视角「${selectedCamera.label}」在部分标记片段中缺失"
+                                        } else {
+                                            "共 ${resolvedMarkedSegments.size} 段拼接 · ${TeslaCamParser.formatClockOnly(startWall)} → ${TeslaCamParser.formatClockOnly(endWall)}"
+                                        },
+                                        color = if (resolvedMarkedSegments.isEmpty()) Color(0xFFEF4444) else Color.White,
                                         fontSize = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Medium,
                                     )
+
+                                    Column {
+                                        Text(
+                                            text = "起点视频：${startMark.clipTitle}",
+                                            color = Color(0xFF93C5FD),
+                                            fontSize = 11.sp,
+                                        )
+                                        Text(
+                                            text = "起点偏移：+${TeslaCamParser.formatDuration(markedStartOffsetMs.toLong())} (${TeslaCamParser.formatClockOnly(startWall)})",
+                                            color = TeslaTextSecondary,
+                                            fontSize = 11.sp,
+                                        )
+                                        Slider(
+                                            value = markedStartOffsetMs,
+                                            onValueChange = { markedStartOffsetMs = it },
+                                            valueRange = 0f..59_000f,
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = Color(0xFF3B82F6),
+                                                activeTrackColor = Color(0xFF3B82F6),
+                                                inactiveTrackColor = TeslaDarkSurfaceVariant,
+                                            ),
+                                        )
+                                    }
+
+                                    if (resolvedMarkedSegments.size > 2) {
+                                        Text(
+                                            text = "自动包含中间连续片段：${resolvedMarkedSegments.size - 2} 段（完整保留）",
+                                            color = TeslaTextSecondary,
+                                            fontSize = 11.sp,
+                                        )
+                                    }
+
+                                    Column {
+                                        Text(
+                                            text = "终点视频：${endMark.clipTitle}",
+                                            color = Color(0xFF67E8F9),
+                                            fontSize = 11.sp,
+                                        )
+                                        Text(
+                                            text = "终点偏移：+${TeslaCamParser.formatDuration(markedEndOffsetMs.toLong())} (${TeslaCamParser.formatClockOnly(endWall)})",
+                                            color = TeslaTextSecondary,
+                                            fontSize = 11.sp,
+                                        )
+                                        Slider(
+                                            value = markedEndOffsetMs,
+                                            onValueChange = { markedEndOffsetMs = it },
+                                            valueRange = 1_000f..60_000f,
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = Color(0xFF06B6D4),
+                                                activeTrackColor = Color(0xFF06B6D4),
+                                                inactiveTrackColor = TeslaDarkSurfaceVariant,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        NativeExportMode.SINGLE_CLIP -> {
+                            val startWallClock = TeslaCamParser.formatClockOnly(clip.timestampMs + singleStartMs)
+                            val endWallClock = TeslaCamParser.formatClockOnly(clip.timestampMs + singleEndMs)
+                            val rangeDurationSec = ((singleEndMs - singleStartMs).coerceAtLeast(0L) / 1000L)
+
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = TeslaDarkBackground,
+                                border = BorderStroke(1.dp, TeslaBorder),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "时间区间",
+                                            color = TeslaTextSecondary,
+                                            fontSize = 12.sp,
+                                        )
+                                        Text(
+                                            text = "$startWallClock ~ $endWallClock (${rangeDurationSec}s)",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+
+                                    RangeSlider(
+                                        value = singleRange,
+                                        onValueChange = { updated ->
+                                            val minGap = 500f
+                                            val clampedStart = updated.start.coerceIn(0f, effectiveDurationMs - minGap)
+                                            val clampedEnd = updated.endInclusive.coerceIn(clampedStart + minGap, effectiveDurationMs.toFloat())
+                                            singleRange = clampedStart..clampedEnd
+                                        },
+                                        onValueChangeFinished = {
+                                            val newStart = singleRange.start.toLong()
+                                            val newEnd = singleRange.endInclusive.toLong()
+                                            onUpdateSingleClipTrim(
+                                                clip,
+                                                newStart,
+                                                if (newEnd >= effectiveDurationMs - 250L) null else newEnd,
+                                            )
+                                        },
+                                        valueRange = 0f..effectiveDurationMs.toFloat(),
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = TeslaRed,
+                                            activeTrackColor = TeslaRed,
+                                            inactiveTrackColor = TeslaDarkSurfaceVariant,
+                                        ),
+                                    )
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                val pos = currentPositionMs.coerceIn(0L, effectiveDurationMs - 500L)
+                                                val newEnd = singleEndMs.coerceAtLeast(pos + 500L).coerceAtMost(effectiveDurationMs)
+                                                singleRange = pos.toFloat()..newEnd.toFloat()
+                                                onUpdateSingleClipTrim(clip, pos, if (newEnd >= effectiveDurationMs - 250L) null else newEnd)
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text("起点=当前", fontSize = 11.sp, maxLines = 1)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                val pos = currentPositionMs.coerceIn(500L, effectiveDurationMs)
+                                                val newStart = singleStartMs.coerceAtMost(pos - 500L).coerceAtLeast(0L)
+                                                singleRange = newStart.toFloat()..pos.toFloat()
+                                                onUpdateSingleClipTrim(clip, newStart, pos)
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text("终点=当前", fontSize = 11.sp, maxLines = 1)
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                singleRange = 0f..effectiveDurationMs.toFloat()
+                                                onUpdateSingleClipTrim(clip, 0L, null)
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                        ) {
+                                            Text("整段", fontSize = 11.sp, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        NativeExportMode.SESSION_CONCAT -> {
+                            val safeStartIdx = startClipIndex.coerceIn(0, contiguousClips.lastIndex)
+                            val safeEndIdx = endClipIndex.coerceIn(safeStartIdx, contiguousClips.lastIndex)
+                            val startClip = contiguousClips[safeStartIdx]
+                            val endClip = contiguousClips[safeEndIdx]
+                            val selectedCount = safeEndIdx - safeStartIdx + 1
+
+                            val startEpoch = startClip.timestampMs + multiStartOffsetMs.toLong()
+                            val endEpoch = endClip.timestampMs + multiEndOffsetMs.toLong()
+                            val approxSeconds = ((endEpoch - startEpoch).coerceAtLeast(0L) / 1000L)
+
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = TeslaDarkBackground,
+                                border = BorderStroke(1.dp, TeslaBorder),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
                                     Text(
-                                        text = "$startWallClock ~ $endWallClock (${rangeDurationSec}s)",
+                                        text = "已选 $selectedCount 段连续片段 · ${TeslaCamParser.formatClockOnly(startEpoch)} ~ ${TeslaCamParser.formatClockOnly(endEpoch)} (约 ${approxSeconds}s)",
                                         color = Color.White,
                                         fontSize = 12.sp,
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = FontWeight.Medium,
                                     )
-                                }
 
-                                RangeSlider(
-                                    value = singleRange,
-                                    onValueChange = { updated ->
-                                        val minGap = 500f
-                                        val clampedStart = updated.start.coerceIn(0f, effectiveDurationMs - minGap)
-                                        val clampedEnd = updated.endInclusive.coerceIn(clampedStart + minGap, effectiveDurationMs.toFloat())
-                                        singleRange = clampedStart..clampedEnd
-                                    },
-                                    onValueChangeFinished = {
-                                        val newStart = singleRange.start.toLong()
-                                        val newEnd = singleRange.endInclusive.toLong()
-                                        onUpdateTrimSelection(
-                                            newStart,
-                                            if (newEnd >= effectiveDurationMs - 250L) null else newEnd,
+                                    ClipIndexDropdown(
+                                        label = "起始片段",
+                                        clips = contiguousClips,
+                                        selectedIndex = safeStartIdx,
+                                        onSelect = { idx ->
+                                            startClipIndex = idx
+                                            if (endClipIndex < idx) endClipIndex = idx
+                                        },
+                                    )
+
+                                    Column {
+                                        Text(
+                                            text = "首段起点偏移：+${TeslaCamParser.formatDuration(multiStartOffsetMs.toLong())} (${TeslaCamParser.formatClockOnly(startEpoch)})",
+                                            color = TeslaTextSecondary,
+                                            fontSize = 11.sp,
                                         )
-                                    },
-                                    valueRange = 0f..effectiveDurationMs.toFloat(),
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = TeslaRed,
-                                        activeTrackColor = TeslaRed,
-                                        inactiveTrackColor = TeslaDarkSurfaceVariant,
-                                    ),
-                                )
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            val pos = currentPositionMs.coerceIn(0L, effectiveDurationMs - 500L)
-                                            val newEnd = singleEndMs.coerceAtLeast(pos + 500L).coerceAtMost(effectiveDurationMs)
-                                            singleRange = pos.toFloat()..newEnd.toFloat()
-                                            onUpdateTrimSelection(pos, if (newEnd >= effectiveDurationMs - 250L) null else newEnd)
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                                        modifier = Modifier.weight(1f),
-                                    ) {
-                                        Text("起点=当前", fontSize = 11.sp, maxLines = 1)
+                                        Slider(
+                                            value = multiStartOffsetMs,
+                                            onValueChange = { multiStartOffsetMs = it },
+                                            valueRange = 0f..59_000f,
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = TeslaRed,
+                                                activeTrackColor = TeslaRed,
+                                                inactiveTrackColor = TeslaDarkSurfaceVariant,
+                                            ),
+                                        )
                                     }
-                                    OutlinedButton(
-                                        onClick = {
-                                            val pos = currentPositionMs.coerceIn(500L, effectiveDurationMs)
-                                            val newStart = singleStartMs.coerceAtMost(pos - 500L).coerceAtLeast(0L)
-                                            singleRange = newStart.toFloat()..pos.toFloat()
-                                            onUpdateTrimSelection(newStart, pos)
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                                        modifier = Modifier.weight(1f),
-                                    ) {
-                                        Text("终点=当前", fontSize = 11.sp, maxLines = 1)
+
+                                    ClipIndexDropdown(
+                                        label = "结束片段",
+                                        clips = contiguousClips,
+                                        selectedIndex = safeEndIdx,
+                                        minIndex = safeStartIdx,
+                                        onSelect = { idx -> endClipIndex = idx },
+                                    )
+
+                                    Column {
+                                        val endIsFull = multiEndOffsetMs >= 59_500f
+                                        Text(
+                                            text = if (endIsFull) {
+                                                "末段结束偏移：到片段结尾"
+                                            } else {
+                                                "末段结束偏移：+${TeslaCamParser.formatDuration(multiEndOffsetMs.toLong())} (${TeslaCamParser.formatClockOnly(endEpoch)})"
+                                            },
+                                            color = TeslaTextSecondary,
+                                            fontSize = 11.sp,
+                                        )
+                                        Slider(
+                                            value = multiEndOffsetMs,
+                                            onValueChange = { multiEndOffsetMs = it },
+                                            valueRange = 1_000f..60_000f,
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = TeslaRed,
+                                                activeTrackColor = TeslaRed,
+                                                inactiveTrackColor = TeslaDarkSurfaceVariant,
+                                            ),
+                                        )
                                     }
-                                    TextButton(
-                                        onClick = {
-                                            singleRange = 0f..effectiveDurationMs.toFloat()
-                                            onUpdateTrimSelection(0L, null)
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                                    ) {
-                                        Text("整段", fontSize = 11.sp, maxLines = 1)
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        // Cross-clip continuous concatenation range picker
-                        val safeStartIdx = startClipIndex.coerceIn(0, contiguousClips.lastIndex)
-                        val safeEndIdx = endClipIndex.coerceIn(safeStartIdx, contiguousClips.lastIndex)
-                        val startClip = contiguousClips[safeStartIdx]
-                        val endClip = contiguousClips[safeEndIdx]
-                        val selectedCount = safeEndIdx - safeStartIdx + 1
-
-                        val startEpoch = startClip.timestampMs + multiStartOffsetMs.toLong()
-                        val endEpoch = endClip.timestampMs + multiEndOffsetMs.toLong()
-                        val approxSeconds = ((endEpoch - startEpoch).coerceAtLeast(0L) / 1000L)
-
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = TeslaDarkBackground,
-                            border = BorderStroke(1.dp, TeslaBorder),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = "已选 $selectedCount 段连续片段 · ${TeslaCamParser.formatClockOnly(startEpoch)} ~ ${TeslaCamParser.formatClockOnly(endEpoch)} (约 ${approxSeconds}s)",
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Medium,
-                                )
-
-                                ClipIndexDropdown(
-                                    label = "起始片段",
-                                    clips = contiguousClips,
-                                    selectedIndex = safeStartIdx,
-                                    onSelect = { idx ->
-                                        startClipIndex = idx
-                                        if (endClipIndex < idx) endClipIndex = idx
-                                    },
-                                )
-
-                                Column {
-                                    Text(
-                                        text = "首段起点偏移：+${TeslaCamParser.formatDuration(multiStartOffsetMs.toLong())} (${TeslaCamParser.formatClockOnly(startEpoch)})",
-                                        color = TeslaTextSecondary,
-                                        fontSize = 11.sp,
-                                    )
-                                    Slider(
-                                        value = multiStartOffsetMs,
-                                        onValueChange = { multiStartOffsetMs = it },
-                                        valueRange = 0f..59_000f,
-                                        colors = SliderDefaults.colors(
-                                            thumbColor = TeslaRed,
-                                            activeTrackColor = TeslaRed,
-                                            inactiveTrackColor = TeslaDarkSurfaceVariant,
-                                        ),
-                                    )
-                                }
-
-                                ClipIndexDropdown(
-                                    label = "结束片段",
-                                    clips = contiguousClips,
-                                    selectedIndex = safeEndIdx,
-                                    minIndex = safeStartIdx,
-                                    onSelect = { idx -> endClipIndex = idx },
-                                )
-
-                                Column {
-                                    val endIsFull = multiEndOffsetMs >= 59_500f
-                                    Text(
-                                        text = if (endIsFull) {
-                                            "末段结束偏移：到片段结尾"
-                                        } else {
-                                            "末段结束偏移：+${TeslaCamParser.formatDuration(multiEndOffsetMs.toLong())} (${TeslaCamParser.formatClockOnly(endEpoch)})"
-                                        },
-                                        color = TeslaTextSecondary,
-                                        fontSize = 11.sp,
-                                    )
-                                    Slider(
-                                        value = multiEndOffsetMs,
-                                        onValueChange = { multiEndOffsetMs = it },
-                                        valueRange = 1_000f..60_000f,
-                                        colors = SliderDefaults.colors(
-                                            thumbColor = TeslaRed,
-                                            activeTrackColor = TeslaRed,
-                                            inactiveTrackColor = TeslaDarkSurfaceVariant,
-                                        ),
-                                    )
                                 }
                             }
                         }
@@ -488,7 +650,7 @@ fun ExportVideoDialog(
                             }
                         }
                         Text(
-                            text = "将按所选时间区间裁剪，并使用 Media3 硬件编码逐帧烧录精确时间水印。",
+                            text = "将按所选区间裁剪/拼接，并使用 Media3 硬件编码逐帧烧录精确时间水印。",
                             color = TeslaTextSecondary,
                             fontSize = 11.sp,
                         )
@@ -559,28 +721,41 @@ fun ExportVideoDialog(
         },
         confirmButton = {
             if (activeTab == 0) {
+                val canExport = when (exportMode) {
+                    NativeExportMode.MARKED_CROSS_CLIP -> resolvedMarkedSegments.isNotEmpty()
+                    NativeExportMode.SINGLE_CLIP -> clip.fileFor(selectedCamera) != null
+                    NativeExportMode.SESSION_CONCAT -> contiguousClips.size >= 2
+                }
                 Button(
                     onClick = {
-                        if (useMultiClip && contiguousClips.size >= 2) {
-                            val safeStartIdx = startClipIndex.coerceIn(0, contiguousClips.lastIndex)
-                            val safeEndIdx = endClipIndex.coerceIn(safeStartIdx, contiguousClips.lastIndex)
-                            val chosenClips = contiguousClips.subList(safeStartIdx, safeEndIdx + 1)
-                            val startOffset = multiStartOffsetMs.toLong()
-                            val endOffset = if (multiEndOffsetMs >= 59_500f) null else multiEndOffsetMs.toLong()
-                            onConfirmNativeExport(chosenClips, selectedCamera, startOffset, endOffset)
-                        } else {
-                            onConfirmNativeExport(
-                                listOf(clip),
-                                selectedCamera,
-                                singleStartMs,
-                                if (singleIsFullClip) null else singleEndMs,
-                            )
+                        when (exportMode) {
+                            NativeExportMode.MARKED_CROSS_CLIP -> {
+                                onConfirmSegmentExport(resolvedMarkedSegments, selectedCamera)
+                            }
+
+                            NativeExportMode.SESSION_CONCAT -> {
+                                val safeStartIdx = startClipIndex.coerceIn(0, contiguousClips.lastIndex)
+                                val safeEndIdx = endClipIndex.coerceIn(safeStartIdx, contiguousClips.lastIndex)
+                                val chosenClips = contiguousClips.subList(safeStartIdx, safeEndIdx + 1)
+                                val startOffset = multiStartOffsetMs.toLong()
+                                val endOffset = if (multiEndOffsetMs >= 59_500f) null else multiEndOffsetMs.toLong()
+                                onConfirmNativeExport(chosenClips, selectedCamera, startOffset, endOffset)
+                            }
+
+                            NativeExportMode.SINGLE_CLIP -> {
+                                onConfirmNativeExport(
+                                    listOf(clip),
+                                    selectedCamera,
+                                    singleStartMs,
+                                    if (singleIsFullClip) null else singleEndMs,
+                                )
+                            }
                         }
                     },
-                    enabled = clip.fileFor(selectedCamera) != null,
+                    enabled = canExport,
                     colors = ButtonDefaults.buttonColors(containerColor = TeslaRed),
                 ) {
-                    Text("确认导出")
+                    Text(if (exportMode == NativeExportMode.MARKED_CROSS_CLIP) "确认拼接导出" else "确认导出")
                 }
             } else {
                 val cmd = TeslaCamParser.buildFfmpegCommand(

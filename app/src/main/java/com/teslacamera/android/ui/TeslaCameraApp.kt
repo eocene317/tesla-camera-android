@@ -256,6 +256,7 @@ fun TeslaCameraApp(
                         filteredClips = uiState.filteredClips,
                         selectedFilter = uiState.filterType,
                         selectedClipId = uiState.selectedClip?.id,
+                        trimSelection = uiState.trimSelection,
                         isScanning = uiState.isScanning,
                         onSelectFilter = viewModel::selectFilter,
                         onSelectClip = viewModel::selectClip,
@@ -312,6 +313,7 @@ fun TeslaCameraApp(
                             filteredClips = uiState.filteredClips,
                             selectedFilter = uiState.filterType,
                             selectedClipId = uiState.selectedClip?.id,
+                            trimSelection = uiState.trimSelection,
                             isScanning = uiState.isScanning,
                             onSelectFilter = viewModel::selectFilter,
                             onSelectClip = viewModel::selectClip,
@@ -336,9 +338,21 @@ fun TeslaCameraApp(
             ffmpegPath = uiState.ffmpegPath,
             ffmpegSourceRoot = uiState.ffmpegSourceRoot,
             ffmpegExportPath = uiState.ffmpegExportPath,
-            onUpdateTrimSelection = viewModel::updateTrimSelection,
+            onUpdateSingleClipTrim = viewModel::updateSingleClipTrim,
             onPickExportDir = { exportDirPicker.launch(null) },
             onResetExportDir = { viewModel.resetExportDirectoryToDefault() },
+            onConfirmSegmentExport = { segments, camera ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                val started = viewModel.startSegmentExport(
+                    segments = segments,
+                    camera = camera,
+                )
+                if (started) {
+                    showExportDialog = false
+                }
+            },
             onConfirmNativeExport = { clips, camera, startMs, endMs ->
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
