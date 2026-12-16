@@ -3,6 +3,8 @@ package com.teslacamera.android.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
@@ -57,15 +60,19 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.teslacamera.android.data.AppPreferences
 import com.teslacamera.android.data.TeslaCamParser
+import com.teslacamera.android.model.BitratePreset
 import com.teslacamera.android.model.CameraAngle
+import com.teslacamera.android.model.ExportEncodingConfig
 import com.teslacamera.android.model.ExportSegmentSpec
 import com.teslacamera.android.model.ExportStatus
 import com.teslacamera.android.model.ExportTask
+import com.teslacamera.android.model.ExportVideoCodec
 import com.teslacamera.android.model.TeslaClip
 import com.teslacamera.android.model.TrimSelection
 import com.teslacamera.android.ui.theme.TeslaBorder
@@ -82,6 +89,7 @@ private enum class NativeExportMode {
     SESSION_CONCAT,
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ExportVideoDialog(
     clip: TeslaClip,
@@ -90,25 +98,32 @@ fun ExportVideoDialog(
     currentPositionMs: Long,
     clipDurationMs: Long,
     trimSelection: TrimSelection,
+    initialBitratePreset: BitratePreset,
+    initialCustomBitrateMbps: String,
+    initialCodec: ExportVideoCodec,
     exportDirLabel: String,
     hasCustomExportDir: Boolean,
     ffmpegPath: String,
     ffmpegSourceRoot: String,
     ffmpegExportPath: String,
+    ffmpegCrf: String,
     onUpdateSingleClipTrim: (TeslaClip, Long, Long?) -> Unit,
+    onUpdateEncodingConfig: (BitratePreset, String, ExportVideoCodec) -> Unit,
     onPickExportDir: () -> Unit,
     onResetExportDir: () -> Unit,
     onConfirmSegmentExport: (
         segments: List<ExportSegmentSpec>,
         camera: CameraAngle,
+        encodingConfig: ExportEncodingConfig,
     ) -> Unit,
     onConfirmNativeExport: (
         clips: List<TeslaClip>,
         camera: CameraAngle,
         firstClipStartMs: Long,
         lastClipEndMs: Long?,
+        encodingConfig: ExportEncodingConfig,
     ) -> Unit,
-    onUpdateFfmpegConfig: (String, String, String) -> Unit,
+    onUpdateFfmpegConfig: (String, String, String, String) -> Unit,
     onCopySuccess: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -197,6 +212,20 @@ fun ExportVideoDialog(
     var localFfmpegPath by remember(ffmpegPath) { mutableStateOf(ffmpegPath) }
     var localSourceRoot by remember(ffmpegSourceRoot) { mutableStateOf(ffmpegSourceRoot) }
     var localExportPath by remember(ffmpegExportPath) { mutableStateOf(ffmpegExportPath) }
+    var localFfmpegCrf by remember(ffmpegCrf) { mutableStateOf(ffmpegCrf) }
+
+    var selectedBitratePreset by remember(initialBitratePreset) { mutableStateOf(initialBitratePreset) }
+    var customBitrateText by remember(initialCustomBitrateMbps) { mutableStateOf(initialCustomBitrateMbps) }
+    var selectedCodec by remember(initialCodec) { mutableStateOf(initialCodec) }
+
+    val parsedCustomMbps = ExportEncodingConfig.parseCustomMbps(customBitrateText)
+    val isCustomBitrateInvalid = selectedBitratePreset == BitratePreset.CUSTOM && parsedCustomMbps == null
+
+    val currentEncodingConfig = ExportEncodingConfig(
+        bitratePreset = selectedBitratePreset,
+        customBitrateMbps = parsedCustomMbps ?: 4.0,
+        codec = selectedCodec,
+    )
     val clipboard = LocalClipboardManager.current
 
     val singleStartMs = singleRange.start.toLong().coerceAtLeast(0L)
@@ -600,6 +629,111 @@ fun ExportVideoDialog(
                         }
                     }
 
+                    // Bitrate & Codec settings section
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = TeslaDarkBackground,
+                        border = BorderStroke(1.dp, TeslaBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "导出码率 (VBR)",
+                                    color = TeslaTextSecondary,
+                                    fontSize = 12.sp,
+                                )
+                                Text(
+                                    text = currentEncodingConfig.summaryLabel(),
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                BitratePreset.entries.forEach { preset ->
+                                    FilterChip(
+                                        selected = selectedBitratePreset == preset,
+                                        onClick = {
+                                            selectedBitratePreset = preset
+                                            onUpdateEncodingConfig(preset, customBitrateText, selectedCodec)
+                                        },
+                                        label = { Text(preset.label, fontSize = 11.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = TeslaRed,
+                                            selectedLabelColor = Color.White,
+                                        ),
+                                    )
+                                }
+                            }
+
+                            if (selectedBitratePreset == BitratePreset.CUSTOM) {
+                                OutlinedTextField(
+                                    value = customBitrateText,
+                                    onValueChange = { raw ->
+                                        val filtered = raw.filter { it.isDigit() || it == '.' }
+                                        customBitrateText = filtered
+                                        onUpdateEncodingConfig(selectedBitratePreset, filtered, selectedCodec)
+                                    },
+                                    label = { Text("自定义码率 (Mbps)", fontSize = 11.sp) },
+                                    placeholder = { Text("例如 3.5（范围 0.5 ~ 50）", fontSize = 11.sp) },
+                                    suffix = { Text("Mbps", fontSize = 12.sp, color = TeslaTextSecondary) },
+                                    isError = isCustomBitrateInvalid,
+                                    supportingText = {
+                                        if (isCustomBitrateInvalid) {
+                                            Text(
+                                                text = "请输入 0.5 ~ 50.0 之间的数字",
+                                                color = Color(0xFFEF4444),
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                    },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "编码格式",
+                                    color = TeslaTextSecondary,
+                                    fontSize = 12.sp,
+                                )
+                                ExportVideoCodec.entries.forEach { codec ->
+                                    FilterChip(
+                                        selected = selectedCodec == codec,
+                                        onClick = {
+                                            selectedCodec = codec
+                                            onUpdateEncodingConfig(selectedBitratePreset, customBitrateText, codec)
+                                        },
+                                        label = { Text(codec.label, fontSize = 11.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Color(0xFF1D4ED8),
+                                            selectedLabelColor = Color.White,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // Output folder section
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
@@ -656,6 +790,7 @@ fun ExportVideoDialog(
                         )
                     }
                 } else {
+                    val parsedCrf = localFfmpegCrf.trim().toIntOrNull()?.takeIf { it in 0..51 }
                     val generatedCmd = TeslaCamParser.buildFfmpegCommand(
                         ffmpegPath = localFfmpegPath,
                         sourceRoot = localSourceRoot,
@@ -664,13 +799,20 @@ fun ExportVideoDialog(
                         camera = selectedCamera,
                         trimStartMs = singleStartMs,
                         trimEndMs = if (singleIsFullClip) null else singleEndMs,
+                        codec = selectedCodec,
+                        crf = if (selectedBitratePreset == BitratePreset.MATCH_SOURCE) parsedCrf else null,
+                        bitrateMbps = if (selectedBitratePreset != BitratePreset.MATCH_SOURCE) {
+                            currentEncodingConfig.explicitBitrateBps()?.let { it / 1_000_000.0 }
+                        } else {
+                            null
+                        },
                     )
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = localSourceRoot,
                             onValueChange = {
                                 localSourceRoot = it
-                                onUpdateFfmpegConfig(localFfmpegPath, it, localExportPath)
+                                onUpdateFfmpegConfig(localFfmpegPath, it, localExportPath, localFfmpegCrf)
                             },
                             label = { Text("原始根目录 (../TeslaCam)", fontSize = 11.sp) },
                             singleLine = true,
@@ -680,7 +822,7 @@ fun ExportVideoDialog(
                             value = localFfmpegPath,
                             onValueChange = {
                                 localFfmpegPath = it
-                                onUpdateFfmpegConfig(it, localSourceRoot, localExportPath)
+                                onUpdateFfmpegConfig(it, localSourceRoot, localExportPath, localFfmpegCrf)
                             },
                             label = { Text("ffmpeg 路径", fontSize = 11.sp) },
                             singleLine = true,
@@ -690,9 +832,21 @@ fun ExportVideoDialog(
                             value = localExportPath,
                             onValueChange = {
                                 localExportPath = it
-                                onUpdateFfmpegConfig(localFfmpegPath, localSourceRoot, it)
+                                onUpdateFfmpegConfig(localFfmpegPath, localSourceRoot, it, localFfmpegCrf)
                             },
                             label = { Text("导出目录路径", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = localFfmpegCrf,
+                            onValueChange = { raw ->
+                                val digits = raw.filter { it.isDigit() }.take(2)
+                                localFfmpegCrf = digits
+                                onUpdateFfmpegConfig(localFfmpegPath, localSourceRoot, localExportPath, digits)
+                            },
+                            label = { Text("CRF 画质 (0~51，留空则不设，常用 18~23)", fontSize = 11.sp) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -721,7 +875,7 @@ fun ExportVideoDialog(
         },
         confirmButton = {
             if (activeTab == 0) {
-                val canExport = when (exportMode) {
+                val canExport = !isCustomBitrateInvalid && when (exportMode) {
                     NativeExportMode.MARKED_CROSS_CLIP -> resolvedMarkedSegments.isNotEmpty()
                     NativeExportMode.SINGLE_CLIP -> clip.fileFor(selectedCamera) != null
                     NativeExportMode.SESSION_CONCAT -> contiguousClips.size >= 2
@@ -730,7 +884,7 @@ fun ExportVideoDialog(
                     onClick = {
                         when (exportMode) {
                             NativeExportMode.MARKED_CROSS_CLIP -> {
-                                onConfirmSegmentExport(resolvedMarkedSegments, selectedCamera)
+                                onConfirmSegmentExport(resolvedMarkedSegments, selectedCamera, currentEncodingConfig)
                             }
 
                             NativeExportMode.SESSION_CONCAT -> {
@@ -739,7 +893,7 @@ fun ExportVideoDialog(
                                 val chosenClips = contiguousClips.subList(safeStartIdx, safeEndIdx + 1)
                                 val startOffset = multiStartOffsetMs.toLong()
                                 val endOffset = if (multiEndOffsetMs >= 59_500f) null else multiEndOffsetMs.toLong()
-                                onConfirmNativeExport(chosenClips, selectedCamera, startOffset, endOffset)
+                                onConfirmNativeExport(chosenClips, selectedCamera, startOffset, endOffset, currentEncodingConfig)
                             }
 
                             NativeExportMode.SINGLE_CLIP -> {
@@ -748,6 +902,7 @@ fun ExportVideoDialog(
                                     selectedCamera,
                                     singleStartMs,
                                     if (singleIsFullClip) null else singleEndMs,
+                                    currentEncodingConfig,
                                 )
                             }
                         }
@@ -758,6 +913,7 @@ fun ExportVideoDialog(
                     Text(if (exportMode == NativeExportMode.MARKED_CROSS_CLIP) "确认拼接导出" else "确认导出")
                 }
             } else {
+                val parsedCrf = localFfmpegCrf.trim().toIntOrNull()?.takeIf { it in 0..51 }
                 val cmd = TeslaCamParser.buildFfmpegCommand(
                     ffmpegPath = localFfmpegPath,
                     sourceRoot = localSourceRoot,
@@ -766,6 +922,13 @@ fun ExportVideoDialog(
                     camera = selectedCamera,
                     trimStartMs = singleStartMs,
                     trimEndMs = if (singleIsFullClip) null else singleEndMs,
+                    codec = selectedCodec,
+                    crf = if (selectedBitratePreset == BitratePreset.MATCH_SOURCE) parsedCrf else null,
+                    bitrateMbps = if (selectedBitratePreset != BitratePreset.MATCH_SOURCE) {
+                        currentEncodingConfig.explicitBitrateBps()?.let { it / 1_000_000.0 }
+                    } else {
+                        null
+                    },
                 )
                 Button(
                     onClick = {
@@ -903,9 +1066,14 @@ fun ExportTasksDialog(
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        if (task.rangeLabel.isNotBlank()) {
+                                        if (task.rangeLabel.isNotBlank() || task.encodingLabel.isNotBlank()) {
+                                            val meta = buildString {
+                                                append("视角：${task.camera.label}")
+                                                if (task.encodingLabel.isNotBlank()) append(" · ${task.encodingLabel}")
+                                                if (task.rangeLabel.isNotBlank()) append(" · ${task.rangeLabel}")
+                                            }
                                             Text(
-                                                text = "视角：${task.camera.label} · 区间：${task.rangeLabel}",
+                                                text = meta,
                                                 color = Color(0xFF93C5FD),
                                                 fontSize = 11.sp,
                                             )

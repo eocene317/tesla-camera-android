@@ -6,21 +6,28 @@ import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.teslacamera.android.BuildConfig
 import com.teslacamera.android.data.AppPreferences
 import com.teslacamera.android.data.TeslaCamParser
 import com.teslacamera.android.data.TeslaCamScanner
 import com.teslacamera.android.export.EnqueueExportResult
 import com.teslacamera.android.export.VideoExportManager
+import com.teslacamera.android.model.AppReleaseInfo
+import com.teslacamera.android.model.BitratePreset
 import com.teslacamera.android.model.CameraAngle
 import com.teslacamera.android.model.ClipType
+import com.teslacamera.android.model.ExportEncodingConfig
 import com.teslacamera.android.model.ExportSegmentSpec
 import com.teslacamera.android.model.ExportTask
+import com.teslacamera.android.model.ExportVideoCodec
 import com.teslacamera.android.model.PlayerLayoutMode
 import com.teslacamera.android.model.TeslaClip
 import com.teslacamera.android.model.TrimMarker
 import com.teslacamera.android.model.TrimSelection
 import com.teslacamera.android.player.MultiCameraPlayerController
 import com.teslacamera.android.player.PlaybackUiState
+import com.teslacamera.android.update.AppUpdateChecker
+import com.teslacamera.android.update.UpdateCheckResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,9 +46,16 @@ data class MainUiState(
     val exportDirUriString: String? = null,
     val exportDirLabel: String = AppPreferences.DEFAULT_EXPORT_LABEL,
     val preferredExportCamera: CameraAngle = CameraAngle.FRONT,
+    val exportBitratePreset: BitratePreset = BitratePreset.MATCH_SOURCE,
+    val exportCustomBitrateMbps: String = "4.0",
+    val exportVideoCodec: ExportVideoCodec = ExportVideoCodec.H264,
     val ffmpegPath: String = "ffmpeg",
     val ffmpegSourceRoot: String = "",
     val ffmpegExportPath: String = "",
+    val ffmpegCrf: String = "20",
+    val isCheckingUpdate: Boolean = false,
+    val availableUpdate: AppReleaseInfo? = null,
+    val showUpdateDialog: Boolean = false,
     val snackbarMessage: String? = null,
 ) {
     val filteredClips: List<TeslaClip>
@@ -76,9 +90,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             exportDirUriString = prefs.exportTreeUri,
             exportDirLabel = prefs.exportDirLabel,
             preferredExportCamera = prefs.preferredExportCamera,
+            exportBitratePreset = prefs.exportBitratePreset,
+            exportCustomBitrateMbps = prefs.exportCustomBitrateMbps,
+            exportVideoCodec = prefs.exportVideoCodec,
             ffmpegPath = prefs.ffmpegPath,
             ffmpegSourceRoot = prefs.ffmpegSourceRoot,
             ffmpegExportPath = prefs.ffmpegExportPath,
+            ffmpegCrf = prefs.ffmpegCrf,
         ),
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -88,6 +106,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         restoreSavedDirectory()
+        checkForUpdate(manual = false)
+    }
+
+    fun checkForUpdate(manual: Boolean) {
+        if (_uiState.value.isCheckingUpdate) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingUpdate = true) }
+            when (val result = AppUpdateChecker.checkForUpdate(BuildConfig.VERSION_NAME)) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    val isIgnored = prefs.ignoredUpdateTag == result.release.tagName
+                    _uiState.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            availableUpdate = result.release,
+                            showUpdateDialog = manual || !isIgnored,
+                        )
+                    }
+                }
+
+                is UpdateCheckResult.UpToDate -> {
+                    _uiState.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            availableUpdate = null,
+                            snackbarMessage = if (manual) "当前已是最新版本 (v${result.currentVersion})" else it.snackbarMessage,
+                        )
+                    }
+                }
+
+                is UpdateCheckResult.Failed -> {
+                    _uiState.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            snackbarMessage = if (manual) "检查更新失败：${result.message}" else it.snackbarMessage,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun openUpdateDialog() {
+        val update = _uiState.value.availableUpdate
+        if (update != null) {
+            _uiState.update { it.copy(showUpdateDialog = true) }
+        } else {
+            checkForUpdate(manual = true)
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _uiState.update { it.copy(showUpdateDialog = false) }
+    }
+
+    fun ignoreCurrentUpdate() {
+        val tag = _uiState.value.availableUpdate?.tagName
+        if (tag != null) {
+            prefs.ignoredUpdateTag = tag
+        }
+        _uiState.update { it.copy(showUpdateDialog = false) }
     }
 
     private fun restoreSavedDirectory() {
@@ -293,15 +371,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(preferredExportCamera = camera) }
     }
 
-    fun updateFfmpegConfig(ffmpegPath: String, sourceRoot: String, exportPath: String) {
+    fun updateExportEncodingConfig(
+        preset: BitratePreset,
+        customBitrateText: String,
+        codec: ExportVideoCodec,
+    ) {
+        prefs.exportBitratePreset = preset
+        prefs.exportCustomBitrateMbps = customBitrateText
+        prefs.exportVideoCodec = codec
+        _uiState.update {
+            it.copy(
+                exportBitratePreset = preset,
+                exportCustomBitrateMbps = customBitrateText,
+                exportVideoCodec = codec,
+            )
+        }
+    }
+
+    fun updateFfmpegConfig(ffmpegPath: String, sourceRoot: String, exportPath: String, crf: String) {
         prefs.ffmpegPath = ffmpegPath
         prefs.ffmpegSourceRoot = sourceRoot
         prefs.ffmpegExportPath = exportPath
+        prefs.ffmpegCrf = crf
         _uiState.update {
             it.copy(
                 ffmpegPath = ffmpegPath,
                 ffmpegSourceRoot = sourceRoot,
                 ffmpegExportPath = exportPath,
+                ffmpegCrf = crf,
             )
         }
     }
@@ -309,6 +406,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startSegmentExport(
         segments: List<ExportSegmentSpec>,
         camera: CameraAngle,
+        encodingConfig: ExportEncodingConfig,
     ): Boolean {
         if (segments.isEmpty()) {
             showMessage("所选片段中缺少「${camera.label}」视角视频")
@@ -320,6 +418,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val result = exportManager.enqueueSegmentExport(
             segments = segments,
             camera = camera,
+            encodingConfig = encodingConfig,
             exportTreeUri = exportTreeUri,
             exportDirLabel = _uiState.value.exportDirLabel,
         )
@@ -331,6 +430,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         camera: CameraAngle,
         firstClipStartMs: Long,
         lastClipEndMs: Long?,
+        encodingConfig: ExportEncodingConfig,
     ): Boolean {
         if (clips.isEmpty()) {
             showMessage("请先选择要导出的视频片段")
@@ -344,6 +444,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             camera = camera,
             firstClipStartMs = firstClipStartMs,
             lastClipEndMs = lastClipEndMs,
+            encodingConfig = encodingConfig,
             exportTreeUri = exportTreeUri,
             exportDirLabel = _uiState.value.exportDirLabel,
         )

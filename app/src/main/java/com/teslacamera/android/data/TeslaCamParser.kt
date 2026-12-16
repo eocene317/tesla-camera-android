@@ -3,7 +3,9 @@ package com.teslacamera.android.data
 import com.teslacamera.android.model.CameraAngle
 import com.teslacamera.android.model.CameraFile
 import com.teslacamera.android.model.ClipType
+import com.teslacamera.android.model.ExportEncodingConfig
 import com.teslacamera.android.model.ExportSegmentSpec
+import com.teslacamera.android.model.ExportVideoCodec
 import com.teslacamera.android.model.TeslaClip
 import com.teslacamera.android.model.TeslaEvent
 import com.teslacamera.android.model.TrimMarker
@@ -393,6 +395,9 @@ object TeslaCamParser {
         camera: CameraAngle,
         trimStartMs: Long = 0L,
         trimEndMs: Long? = null,
+        codec: ExportVideoCodec = ExportVideoCodec.H264,
+        crf: Int? = null,
+        bitrateMbps: Double? = null,
     ): String {
         val file = clip.fileFor(camera) ?: return ""
         val cleanFfmpeg = ffmpegPath.ifBlank { "ffmpeg" }
@@ -423,7 +428,25 @@ object TeslaCamParser {
             }
         }
 
-        return "$cleanFfmpeg -y$trimArgs -i \"$inputPath\" -vf \"drawtext=fontsize=52:fontcolor=white:box=1:boxborderw=10:x=10:y=10:boxcolor=black@0.4:text='%{pts\\\\:localtime\\\\:$startEpochSec}'\" \"$outputPath\""
+        val rateArgs = buildString {
+            if (crf != null || bitrateMbps != null || codec != ExportVideoCodec.H264) {
+                append(" -c:v ")
+                append(codec.ffmpegEncoder)
+            }
+            when {
+                bitrateMbps != null -> {
+                    append(" -b:v ")
+                    append(ExportEncodingConfig.formatMbps(bitrateMbps))
+                    append("M")
+                }
+                crf != null -> {
+                    append(" -crf ")
+                    append(crf.coerceIn(0, 51))
+                }
+            }
+        }
+
+        return "$cleanFfmpeg -y$trimArgs -i \"$inputPath\" -vf \"drawtext=fontsize=52:fontcolor=white:box=1:boxborderw=10:x=10:y=10:boxcolor=black@0.4:text='%{pts\\\\:localtime\\\\:$startEpochSec}'\"$rateArgs \"$outputPath\""
     }
 
     private class MutableClipBuilder(

@@ -7,6 +7,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.MediaCodecInfo
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -31,6 +32,7 @@ import androidx.media3.effect.TextOverlay
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultDecoderFactory
+import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
@@ -39,8 +41,10 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
 import com.teslacamera.android.data.TeslaCamParser
 import com.teslacamera.android.model.CameraAngle
+import com.teslacamera.android.model.ExportEncodingConfig
 import com.teslacamera.android.model.ExportSegmentSpec
 import com.teslacamera.android.model.ExportStatus
 import com.teslacamera.android.model.ExportTask
@@ -74,6 +78,7 @@ sealed class EnqueueExportResult {
 private data class PendingExportRequest(
     val taskId: String,
     val segments: List<ExportSegmentSpec>,
+    val encodingConfig: ExportEncodingConfig,
     val fileName: String,
     val exportTreeUri: Uri?,
     val exportDirLabel: String,
@@ -116,6 +121,7 @@ class VideoExportManager(
         camera: CameraAngle,
         firstClipStartMs: Long,
         lastClipEndMs: Long?,
+        encodingConfig: ExportEncodingConfig = ExportEncodingConfig(),
         exportTreeUri: Uri?,
         exportDirLabel: String,
     ): EnqueueExportResult {
@@ -137,6 +143,7 @@ class VideoExportManager(
         return enqueueSegmentExport(
             segments = segmentSpecs,
             camera = camera,
+            encodingConfig = encodingConfig,
             exportTreeUri = exportTreeUri,
             exportDirLabel = exportDirLabel,
         )
@@ -149,6 +156,7 @@ class VideoExportManager(
     fun enqueueSegmentExport(
         segments: List<ExportSegmentSpec>,
         camera: CameraAngle,
+        encodingConfig: ExportEncodingConfig = ExportEncodingConfig(),
         exportTreeUri: Uri?,
         exportDirLabel: String,
     ): EnqueueExportResult {
@@ -180,7 +188,7 @@ class VideoExportManager(
 
         val sourceKey = normalizedSegments.joinToString("|") {
             "${it.file.relativePath}:${it.clipStartMs}:${it.clipEndMs ?: -1L}"
-        }
+        } + "@${encodingConfig.summaryLabel()}"
         val duplicate = _tasks.value.any {
             it.sourceKey == sourceKey && it.status != ExportStatus.FAILED
         }
@@ -208,6 +216,7 @@ class VideoExportManager(
             fileName = outputFileName,
             camera = camera,
             rangeLabel = rangeLabel,
+            encodingLabel = encodingConfig.summaryLabel(),
             exportDirLabel = exportDirLabel,
             status = ExportStatus.IN_PROGRESS,
             progressPercent = 0,
@@ -219,6 +228,7 @@ class VideoExportManager(
             PendingExportRequest(
                 taskId = taskId,
                 segments = normalizedSegments,
+                encodingConfig = encodingConfig,
                 fileName = outputFileName,
                 exportTreeUri = exportTreeUri,
                 exportDirLabel = exportDirLabel,
@@ -264,7 +274,7 @@ class VideoExportManager(
                 it.copy(message = "正在裁剪并烧录时间水印...")
             }
 
-            runTransformer(request.taskId, resolvedSegments, tempFile)
+            runTransformer(request.taskId, resolvedSegments, request.encodingConfig, tempFile)
 
             updateTask(request.taskId) {
                 it.copy(progressPercent = 98, message = "正在写入目标目录...")
@@ -313,12 +323,14 @@ class VideoExportManager(
         val outputDurationMs: Long,
         val videoWidth: Int,
         val videoHeight: Int,
+        val sourceBitrateBps: Int?,
     )
 
     private data class VideoMetadata(
         val durationMs: Long?,
         val width: Int,
         val height: Int,
+        val bitrateBps: Int?,
     )
 
     private fun measureAndNormalizeSegments(specs: List<ExportSegmentSpec>): List<ResolvedSegment> {
@@ -336,6 +348,7 @@ class VideoExportManager(
                 outputDurationMs = outputDur,
                 videoWidth = meta.width,
                 videoHeight = meta.height,
+                sourceBitrateBps = meta.bitrateBps,
             )
         }
     }
@@ -353,9 +366,17 @@ class VideoExportManager(
             val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
                 ?.toIntOrNull()
                 ?.takeIf { it > 0 } ?: 960
-            VideoMetadata(durationMs = durationMs, width = width, height = height)
+            val bitrateBps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)
+                ?.toIntOrNull()
+                ?.takeIf { it > 100_000 }
+            VideoMetadata(
+                durationMs = durationMs,
+                width = width,
+                height = height,
+                bitrateBps = bitrateBps,
+            )
         } catch (_: Throwable) {
-            VideoMetadata(durationMs = null, width = 1280, height = 960)
+            VideoMetadata(durationMs = null, width = 1280, height = 960, bitrateBps = null)
         } finally {
             runCatching { retriever.release() }
         }
@@ -364,6 +385,7 @@ class VideoExportManager(
     private suspend fun runTransformer(
         taskId: String,
         segments: List<ResolvedSegment>,
+        encodingConfig: ExportEncodingConfig,
         outputFile: File,
     ) = withContext(Dispatchers.Main) {
         val timelineSegments = mutableListOf<WatermarkTimelineSegment>()
@@ -416,6 +438,19 @@ class VideoExportManager(
             androidx.media3.common.util.Clock.DEFAULT,
         )
 
+        val targetBitrateBps = encodingConfig.explicitBitrateBps()
+            ?: segments.firstOrNull()?.sourceBitrateBps?.coerceIn(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
+            ?: DEFAULT_MATCH_SOURCE_BITRATE_BPS
+
+        val encoderSettings = VideoEncoderSettings.Builder()
+            .setBitrate(targetBitrateBps)
+            .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+            .build()
+        val encoderFactory = DefaultEncoderFactory.Builder(appContext)
+            .setRequestedVideoEncoderSettings(encoderSettings)
+            .setEnableFallback(true)
+            .build()
+
         val progressHolder = ProgressHolder()
         var progressJob: Job? = null
 
@@ -423,6 +458,8 @@ class VideoExportManager(
             suspendCancellableCoroutine<Unit> { continuation ->
                 val transformer = Transformer.Builder(appContext)
                     .setAssetLoaderFactory(assetLoaderFactory)
+                    .setEncoderFactory(encoderFactory)
+                    .setVideoMimeType(encodingConfig.codec.mimeType)
                     .addListener(
                         object : Transformer.Listener {
                             override fun onCompleted(
@@ -631,5 +668,8 @@ class VideoExportManager(
         private const val CHANNEL_ID = "tesla_camera_export"
         private const val DEFAULT_CLIP_DURATION_MS = 60_000L
         private const val MIN_TRIM_DURATION_MS = 500L
+        private const val MIN_BITRATE_BPS = 500_000
+        private const val MAX_BITRATE_BPS = 50_000_000
+        private const val DEFAULT_MATCH_SOURCE_BITRATE_BPS = 4_000_000
     }
 }

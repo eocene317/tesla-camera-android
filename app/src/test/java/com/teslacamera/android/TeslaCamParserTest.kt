@@ -2,11 +2,16 @@ package com.teslacamera.android
 
 import com.teslacamera.android.data.ScannedEntry
 import com.teslacamera.android.data.TeslaCamParser
+import com.teslacamera.android.model.BitratePreset
 import com.teslacamera.android.model.CameraAngle
 import com.teslacamera.android.model.ClipType
+import com.teslacamera.android.model.ExportEncodingConfig
+import com.teslacamera.android.model.ExportVideoCodec
 import com.teslacamera.android.model.TrimMarker
 import com.teslacamera.android.model.WatermarkTimelineSegment
+import com.teslacamera.android.update.AppUpdateChecker
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -303,5 +308,90 @@ class TeslaCamParserTest {
         assertEquals(clipSaved.id, segments[1].clip.id)
         assertEquals(0L, segments[1].clipStartMs)
         assertEquals(25_000L, segments[1].clipEndMs)
+    }
+
+    @Test
+    fun exportEncodingConfig_parsesCustomBitrateAndComputesBps() {
+        assertEquals(3.5, ExportEncodingConfig.parseCustomMbps("3.5")!!, 0.001)
+        assertNull(ExportEncodingConfig.parseCustomMbps("0.1"))
+        assertNull(ExportEncodingConfig.parseCustomMbps("80"))
+        assertNull(ExportEncodingConfig.parseCustomMbps("abc"))
+
+        val customConfig = ExportEncodingConfig(
+            bitratePreset = BitratePreset.CUSTOM,
+            customBitrateMbps = 3.5,
+            codec = ExportVideoCodec.H265,
+        )
+        assertEquals(3_500_000, customConfig.explicitBitrateBps())
+        assertEquals("3.5 Mbps · H.265", customConfig.summaryLabel())
+
+        val matchSource = ExportEncodingConfig(bitratePreset = BitratePreset.MATCH_SOURCE)
+        assertNull(matchSource.explicitBitrateBps())
+    }
+
+    @Test
+    fun buildFfmpegCommand_supportsCrfAndCustomBitrate() {
+        val entries = listOf(
+            ScannedEntry(
+                name = "2024-05-01_12-30-00-front.mp4",
+                uriString = "content://doc/1",
+                relativePath = "/SavedClips/2024-05-01_12-30-00/2024-05-01_12-30-00-front.mp4",
+                relativeDir = "/SavedClips/2024-05-01_12-30-00/",
+            ),
+        )
+        val clip = TeslaCamParser.buildClips(entries, zoneId = shanghaiZone).first()
+
+        val crfCmd = TeslaCamParser.buildFfmpegCommand(
+            ffmpegPath = "ffmpeg",
+            sourceRoot = "/USB/TeslaCam",
+            exportPath = "/Exports",
+            clip = clip,
+            camera = CameraAngle.FRONT,
+            codec = ExportVideoCodec.H264,
+            crf = 20,
+        )
+        assertTrue(crfCmd.contains("-c:v libx264 -crf 20"))
+
+        val bitrateCmd = TeslaCamParser.buildFfmpegCommand(
+            ffmpegPath = "ffmpeg",
+            sourceRoot = "/USB/TeslaCam",
+            exportPath = "/Exports",
+            clip = clip,
+            camera = CameraAngle.FRONT,
+            codec = ExportVideoCodec.H265,
+            bitrateMbps = 3.5,
+        )
+        assertTrue(bitrateCmd.contains("-c:v libx265 -b:v 3.5M"))
+    }
+
+    @Test
+    fun appUpdateChecker_comparesSemverAndParsesReleaseJson() {
+        assertTrue(AppUpdateChecker.isNewerVersion("v1.2.0", "1.1.0"))
+        assertTrue(AppUpdateChecker.isNewerVersion("v1.10.0", "1.2.0"))
+        assertFalse(AppUpdateChecker.isNewerVersion("v1.2.0", "1.2.0"))
+        assertFalse(AppUpdateChecker.isNewerVersion("v1.1.9", "1.2.0"))
+
+        val sampleJson = """
+            {
+              "tag_name": "v1.2.0",
+              "name": "Tesla Camera Android v1.2.0",
+              "body": "Custom bitrate & auto update",
+              "html_url": "https://github.com/eocene317/tesla-camera-android/releases/tag/v1.2.0",
+              "published_at": "2026-12-16T13:00:00Z",
+              "assets": [
+                {
+                  "name": "tesla-camera-android-v1.2.0-release.apk",
+                  "size": 13631488,
+                  "browser_download_url": "https://github.com/eocene317/tesla-camera-android/releases/download/v1.2.0/tesla-camera-android-v1.2.0-release.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = AppUpdateChecker.parseLatestReleaseJson(sampleJson)
+        assertNotNull(parsed)
+        assertEquals("v1.2.0", parsed?.tagName)
+        assertEquals("1.2.0", parsed?.versionName)
+        assertEquals("tesla-camera-android-v1.2.0-release.apk", parsed?.apkFileName)
+        assertEquals("13.0 MB", AppUpdateChecker.formatFileSize(parsed!!.apkSizeBytes))
     }
 }

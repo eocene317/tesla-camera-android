@@ -24,9 +24,11 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.TaskAlt
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -68,6 +70,7 @@ import com.teslacamera.android.ui.components.ClipListPane
 import com.teslacamera.android.ui.components.ExportTasksDialog
 import com.teslacamera.android.ui.components.ExportVideoDialog
 import com.teslacamera.android.ui.components.PlayerPane
+import com.teslacamera.android.ui.components.UpdateDialog
 import com.teslacamera.android.ui.theme.TeslaBorder
 import com.teslacamera.android.ui.theme.TeslaDarkBackground
 import com.teslacamera.android.ui.theme.TeslaDarkSurface
@@ -210,6 +213,28 @@ fun TeslaCameraApp(
                             }
                         }
                     }
+                    IconButton(onClick = { viewModel.openUpdateDialog() }) {
+                        if (uiState.isCheckingUpdate) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        } else {
+                            BadgedBox(
+                                badge = {
+                                    if (uiState.availableUpdate != null) {
+                                        Badge(containerColor = TeslaRed)
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SystemUpdate,
+                                    contentDescription = "检查更新",
+                                )
+                            }
+                        }
+                    }
                 },
             )
         },
@@ -333,27 +358,33 @@ fun TeslaCameraApp(
             currentPositionMs = playbackState.currentPositionMs,
             clipDurationMs = playbackState.durationMs,
             trimSelection = uiState.trimSelection,
+            initialBitratePreset = uiState.exportBitratePreset,
+            initialCustomBitrateMbps = uiState.exportCustomBitrateMbps,
+            initialCodec = uiState.exportVideoCodec,
             exportDirLabel = uiState.exportDirLabel,
             hasCustomExportDir = uiState.exportDirUriString != null,
             ffmpegPath = uiState.ffmpegPath,
             ffmpegSourceRoot = uiState.ffmpegSourceRoot,
             ffmpegExportPath = uiState.ffmpegExportPath,
+            ffmpegCrf = uiState.ffmpegCrf,
             onUpdateSingleClipTrim = viewModel::updateSingleClipTrim,
+            onUpdateEncodingConfig = viewModel::updateExportEncodingConfig,
             onPickExportDir = { exportDirPicker.launch(null) },
             onResetExportDir = { viewModel.resetExportDirectoryToDefault() },
-            onConfirmSegmentExport = { segments, camera ->
+            onConfirmSegmentExport = { segments, camera, encodingConfig ->
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
                 val started = viewModel.startSegmentExport(
                     segments = segments,
                     camera = camera,
+                    encodingConfig = encodingConfig,
                 )
                 if (started) {
                     showExportDialog = false
                 }
             },
-            onConfirmNativeExport = { clips, camera, startMs, endMs ->
+            onConfirmNativeExport = { clips, camera, startMs, endMs, encodingConfig ->
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
@@ -362,6 +393,7 @@ fun TeslaCameraApp(
                     camera = camera,
                     firstClipStartMs = startMs,
                     lastClipEndMs = endMs,
+                    encodingConfig = encodingConfig,
                 )
                 if (started) {
                     showExportDialog = false
@@ -377,6 +409,15 @@ fun TeslaCameraApp(
         ExportTasksDialog(
             tasks = exportTasks,
             onDismiss = { showTasksDialog = false },
+        )
+    }
+
+    val updateRelease = uiState.availableUpdate
+    if (uiState.showUpdateDialog && updateRelease != null) {
+        UpdateDialog(
+            release = updateRelease,
+            onIgnoreVersion = viewModel::ignoreCurrentUpdate,
+            onDismiss = viewModel::dismissUpdateDialog,
         )
     }
 }
